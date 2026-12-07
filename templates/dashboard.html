@@ -53,6 +53,13 @@
       <span id="modelInfo" style="color:#868e96"></span>
     </div>
     <div id="list"></div>
+
+<div id="pagination" style="display:flex;align-items:center;justify-content:center;gap:10px;padding:10px;">
+  <button id="prevPage" type="button">이전</button>
+  <span id="pageInfo" style="font-size:12px;color:#868e96;">1 / 1</span>
+  <button id="nextPage" type="button">다음</button>
+</div>
+</aside>
   </aside>
   <div id="map"></div>
 </div>
@@ -62,8 +69,12 @@ const STATUSES = {{ statuses|tojson }};
 const ADMIN_REQUIRED = {{ admin_required|tojson }};
 const COLOR = { '접수':'#c92a2a', '처리중':'#e8590c', '완료':'#2b8a3e', normal:'#868e96' };
 const $ = id => document.getElementById(id);
+const PAGE_SIZE = 100;
 let reports = [], layer, markers = {}, firstFit = true;
-
+let currentPage = 0;
+let totalReports = 0;
+let currentHasMore = false;
+let currentStats = null;
 const map = L.map('map').setView([37.5665, 126.9780], 12);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
   { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
@@ -99,15 +110,12 @@ function popupHtml(r) {
 }
 
 function render() {
-  const type = $('fType').value, st = $('fStatus').value;
-  const shown = reports.filter(r => (type === 'all' || r.is_pothole) && (!st || r.status === st));
+  const shown = reports;
 
-  const pots = reports.filter(r => r.is_pothole);
-  $('sTotal').textContent = reports.length;
-  $('sPot').textContent = pots.length;
-  $('sWait').textContent = pots.filter(r => r.status !== '완료').length;
-  $('sDone').textContent = pots.filter(r => r.status === '완료').length;
-
+  $('sTotal').textContent = currentStats?.total ?? totalReports;
+  $('sPot').textContent = currentStats?.potholes ?? 0;
+  $('sWait').textContent = currentStats?.waiting ?? 0;
+  $('sDone').textContent = currentStats?.done ?? 0;
   layer.clearLayers(); markers = {};
   shown.filter(r => r.latitude != null).forEach(r => {
     const m = L.circleMarker([r.latitude, r.longitude], {
@@ -120,11 +128,24 @@ function render() {
   $('list').innerHTML = shown.map(r => `
     <div class="item" style="border-left-color:${colorOf(r)}" onclick="focusReport(${r.id})">
       <img src="${imgOf(r)}" loading="lazy">
-      <div><div class="t">#${r.id} ${titleOf(r)} · ${Math.round(r.confidence * 100)}%</div>
-      <div class="s">${r.status} · ${r.created_at}</div>
-      <div class="s">${r.latitude != null ? '📍 ' + r.latitude.toFixed(5) + ', ' + r.longitude.toFixed(5) : '위치 없음'}</div></div>
+      <div style="flex:1">
+        <div class="t">#${r.id} ${titleOf(r)} · ${Math.round(r.confidence * 100)}%</div>
+        <div class="s">${r.status} · ${r.created_at}</div>
+        <div class="s">${r.latitude != null ? '📍 ' + r.latitude.toFixed(5) + ', ' + r.longitude.toFixed(5) : '위치 없음'}</div>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <select onclick="event.stopPropagation()" onchange="event.stopPropagation();setStatus(${r.id},this.value)">
+            ${STATUSES.map(s => `<option value="${s}" ${s === r.status ? 'selected' : ''}>${s}</option>`).join('')}
+          </select>
+          <button type="button" onclick="event.stopPropagation();removeReport(${r.id})">삭제</button>
+        </div>
+      </div>
     </div>`).join('') || '<p style="color:#868e96;text-align:center">신고가 없습니다.</p>';
 
+  $('pageInfo').textContent =
+    `${currentPage + 1} / ${totalPages} (${totalReports}건)`;
+
+  $('prevPage').disabled = currentPage === 0;
+  $('nextPage').disabled = !currentHasMore;
   if (firstFit && Object.keys(markers).length) {
     map.fitBounds(L.featureGroup(Object.values(markers)).getBounds().pad(0.2), { maxZoom: 16 });
     firstFit = false;
@@ -138,10 +159,45 @@ function focusReport(id) {
 }
 
 async function load() {
-  reports = await (await fetch('/api/reports')).json();
+  const params = new URLSearchParams({
+    limit: String(PAGE_SIZE),
+    offset: String(currentPage * PAGE_SIZE),
+    only: $('fType').value === 'pothole' ? 'pothole' : 'all'
+  });
+
+  if ($('fStatus').value) {
+    params.set('status', $('fStatus').value);
+  }
+
   const open = Object.entries(markers).find(([, m]) => m.isPopupOpen());
-  render();
-  if (open && markers[open[0]]) markers[open[0]].openPopup();
+
+  try {
+    const res = await fetch(`/api/reports?${params}`);
+
+    if (!res.ok) {
+      throw new Error(`신고 목록 조회 실패: ${res.status}`);
+    }
+
+    const data = await res.json();
+
+    reports = data.items;
+    totalReports = data.total;
+    currentHasMore = data.has_more;
+    currentStats = data.stats;
+
+    if (reports.length === 0 && currentPage > 0) {
+      currentPage--;
+      return load();
+    }
+
+    render();
+
+    if (open && markers[open[0]]) {
+      markers[open[0]].openPopup();
+    }
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 // ---------- 관리자 요청: 서버에 ADMIN_TOKEN 이 설정돼 있으면 토큰을 함께 보냄 ----------
@@ -197,7 +253,29 @@ $('reloadModel').onclick = async () => {
 fetch('/api/model').then(r => r.json()).then(modelInfo);
 if (ADMIN_REQUIRED) $('reloadModel').title = '관리자 토큰 필요';
 
-$('fType').onchange = render; $('fStatus').onchange = render;
+$('fType').onchange = () => {
+  currentPage = 0;
+  load();
+};
+
+$('fStatus').onchange = () => {
+  currentPage = 0;
+  load();
+};
+
+$('prevPage').onclick = () => {
+  if (currentPage > 0) {
+    currentPage--;
+    load();
+  }
+};
+
+$('nextPage').onclick = () => {
+  if (currentHasMore) {
+    currentPage++;
+    load();
+  }
+};
 load();
 setInterval(load, 10000);   // 10초마다 새 신고 반영
 </script>
