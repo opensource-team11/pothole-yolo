@@ -65,6 +65,7 @@
 | `yolo_detector.py` | YOLO ONNX 추론: 레터박스 전처리, 출력 해석, NMS, 원본 좌표 복원, 상자 그리기 |
 | `classifier.py` | 사용 가능한 판별 방식 자동 선택 (YOLO → SVM → 규칙 기반) |
 | `database.py` | SQLite 저장·조회·상태 변경, 예전 DB 자동 마이그레이션 |
+| `reset_dev.py` | 개발용 신고 데이터베이스 및 관련 이미지 초기화 |
 | `gps_utils.py` | 사진 EXIF에서 GPS 좌표 추출 (도·분·초 → 십진수) |
 | `train_yolo.py` | YOLO 학습 → ONNX 변환 → 시험 |
 | `train.py`, `make_demo_data.py` | 초기 SVM 방식 학습·데모 데이터 |
@@ -73,6 +74,7 @@
 | `render.yaml` | Render 무료 호스팅 배포 설정 |
 | `docs/colab_training.md` | Colab 학습 절차 |
 | `docs/USAGE.md` | 설치·실행·배포 방법 |
+| `reset_dev.py` | 개발용 신고 데이터베이스 및 관련 이미지 초기화 |
 
 ---
 
@@ -127,7 +129,7 @@
 | **Cloudflare Quick Tunnel** | **채택.** 노트북 서버에 공개 https 주소를 연결. 계정·공유기 설정 없이 정식 인증서로 열려 폰 카메라·GPS도 동작하고, 데이터가 노트북에 유지됨 |
 
 공개 주소로 열리므로 다음 보호 기능을 넣었습니다.
-- **관리자 토큰:** 상태 변경·삭제·모델 다시 불러오기는 `X-Admin-Token` 헤더가 맞아야 허용 (`hmac.compare_digest`로 비교)
+- **관리자 토큰:** 상태 변경·삭제·모델 다시 불러오기는 `X-Admin-Token` 헤더의 토큰이 서버의 `ADMIN_TOKEN`과 일치해야 허용됩니다. 토큰이 설정되지 않은 경우에도 관리자 API는 비활성화됩니다 (`hmac.compare_digest`로 비교).
 - **업로드 한도:** 같은 IP는 10분에 30장까지
 - **사진 메타데이터 제거:** 업로드된 사진에서 기기 정보·촬영 위치 등 EXIF를 지우고 저장
 - **업로드 크기 제한:** 15MB

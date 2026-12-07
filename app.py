@@ -82,30 +82,62 @@ def _float(v):
         return None
     return f if f is None or np.isfinite(f) else None
 
-
 def require_admin(fn):
-    """ADMIN_TOKEN 이 설정돼 있으면 요청 헤더 X-Admin-Token 이 같아야 통과."""
+    """관리자 토큰이 설정되어 있고 요청 토큰이 일치해야 통과한다."""
     @wraps(fn)
     def wrapper(*a, **kw):
-        if ADMIN_TOKEN and not hmac.compare_digest(request.headers.get("X-Admin-Token", ""), ADMIN_TOKEN):
-            return jsonify(error="관리자 토큰이 필요합니다.", need_token=True), 401
-        return fn(*a, **kw)
-    return wrapper
+        if not ADMIN_TOKEN:
+            return jsonify(
+                error="관리자 기능이 비활성화되어 있습니다.",
+                need_token=True
+            ), 503
 
+        token = request.headers.get("X-Admin-Token", "")
+
+        if not hmac.compare_digest(token, ADMIN_TOKEN):
+            return jsonify(
+                error="관리자 토큰이 필요합니다.",
+                need_token=True
+            ), 401
+
+        return fn(*a, **kw)
+
+    return wrapper
 
 _hits = defaultdict(deque)
 _hits_lock = threading.Lock()
+_hits_cleanup_at = 0
 
 
 def rate_limited(ip, limit=UPLOAD_LIMIT, window=600):
-    """IP별로 최근 10분 안의 업로드 수를 세서 limit 을 넘으면 True."""
+    """IP별 최근 업로드 수를 제한하고 만료된 IP 기록을 정리한다."""
+    global _hits_cleanup_at
+
     now = time.time()
+
     with _hits_lock:
+        if now - _hits_cleanup_at >= window:
+            expired_before = now - window
+
+            for old_ip in list(_hits):
+                old_q = _hits[old_ip]
+
+                while old_q and old_q[0] < expired_before:
+                    old_q.popleft()
+
+                if not old_q:
+                    del _hits[old_ip]
+
+            _hits_cleanup_at = now
+
         q = _hits[ip]
+
         while q and q[0] < now - window:
             q.popleft()
+
         if len(q) >= limit:
             return True
+
         q.append(now)
         return False
 
@@ -153,19 +185,22 @@ def api_report():
     f = request.files.get("image")
     if not f or not f.filename:
         return jsonify(error="image 파일이 필요합니다."), 400
+
     ext = f.filename.rsplit(".", 1)[-1].lower() if "." in f.filename else "jpg"
     if ext not in ALLOWED:
         return jsonify(error=f"허용되지 않는 형식입니다: {ext}"), 400
+
     raw = f.read()
 
-    # 1) 위치: 요청에 담긴 좌표(브라우저 GPS / 지도 선택) → 없으면 원본 사진 EXIF
+    # 1) 위치 정보
     lat, lng = _float(request.form.get("lat")), _float(request.form.get("lng"))
     source = request.form.get("gps_source", "api")[:16]
+
     if lat is None or lng is None or not (-90 <= lat <= 90 and -180 <= lng <= 180):
         exif = extract_gps(io.BytesIO(raw))
         lat, lng, source = (exif[0], exif[1], "exif") if exif else (None, None, "none")
 
-    # 2) 사진 정리 (회전·축소·EXIF 제거)
+    # 2) 사진 정리
     try:
         jpg, bgr = normalize_image(raw)
     except Exception:
@@ -173,30 +208,59 @@ def api_report():
 
     stem = f"{datetime.now(db.KST):%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
     name = f"{stem}.jpg"
-    with open(os.path.join(UPLOAD_DIR, name), "wb") as out:
-        out.write(jpg)
+    image_paths = [os.path.join(UPLOAD_DIR, name)]
 
-    # 3) 분석
-    t0 = time.time()
-    result = clf.predict(bgr)
-    elapsed = time.time() - t0
+    try:
+        with open(image_paths[0], "wb") as out:
+            out.write(jpg)
 
-    det_name = None
-    if result["boxes"]:
-        from yolo_detector import draw_boxes
-        det_name = f"{stem}_det.jpg"
-        cv2.imwrite(os.path.join(UPLOAD_DIR, det_name), draw_boxes(bgr, result["boxes"]),
-                    [cv2.IMWRITE_JPEG_QUALITY, 85])
+        # 3) 분석
+        t0 = time.time()
+        result = clf.predict(bgr)
+        elapsed = time.time() - t0
 
-    rid = db.add_report(name, lat, lng, source, result, request.form.get("memo", "")[:200], det_name)
+        det_name = None
+        if result["boxes"]:
+            from yolo_detector import draw_boxes
+
+            det_name = f"{stem}_det.jpg"
+            det_path = os.path.join(UPLOAD_DIR, det_name)
+            image_paths.append(det_path)
+
+            if not cv2.imwrite(
+                det_path,
+                draw_boxes(bgr, result["boxes"]),
+                [cv2.IMWRITE_JPEG_QUALITY, 85]
+            ):
+                raise OSError("탐지 결과 이미지 저장에 실패했습니다.")
+
+        # 4) DB 저장
+        rid = db.add_report(
+            name, lat, lng, source, result,
+            request.form.get("memo", "")[:200], det_name
+        )
+
+    except Exception:
+        app.logger.exception("신고 처리 중 오류 발생")
+
+        for file_path in image_paths:
+            try:
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                app.logger.exception("임시 이미지 파일 정리 실패: %s", file_path)
+
+        return jsonify(error="신고 처리 중 오류가 발생했습니다."), 500
+
     print(f"  [신고 #{rid}] {result['method']} 포트홀={result['is_pothole']} "
           f"신뢰도={result['confidence']:.2f} 상자={len(result['boxes'])} ({elapsed:.1f}초) 위치={source}")
+
     rep = db.get_report(rid)
     rep["elapsed_sec"] = round(elapsed, 2)
     return jsonify(rep), 201
 
 
-@app.get("/api/reports")
 @app.get("/api/reports")
 def api_reports():
     try:
