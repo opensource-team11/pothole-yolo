@@ -197,10 +197,30 @@ def api_report():
 
 
 @app.get("/api/reports")
+@app.get("/api/reports")
 def api_reports():
-    return jsonify(db.list_reports(only_potholes=request.args.get("only") == "pothole"))
+    try:
+        limit = int(request.args.get("limit", 100))
+        offset = int(request.args.get("offset", 0))
+    except (TypeError, ValueError):
+        return jsonify(error="limit과 offset은 정수여야 합니다."), 400
 
+    if not 1 <= limit <= 500 or offset < 0:
+        return jsonify(error="limit은 1~500, offset은 0 이상이어야 합니다."), 400
 
+    status = request.args.get("status") or None
+
+    if status and status not in STATUSES:
+        return jsonify(error="잘못된 상태값입니다."), 400
+
+    return jsonify(
+        db.list_reports(
+            only_potholes=request.args.get("only") == "pothole",
+            limit=limit,
+            offset=offset,
+            status=status
+        )
+    )
 @app.patch("/api/reports/<int:rid>")
 @require_admin
 def api_update(rid):

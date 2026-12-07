@@ -76,14 +76,61 @@ def add_report(filename, lat, lng, gps_source, result, memo="", det_filename=Non
         return cur.lastrowid
 
 
-def list_reports(only_potholes=False):
-    q = "SELECT * FROM reports"
-    if only_potholes:
-        q += " WHERE is_pothole = 1"
-    q += " ORDER BY id DESC"
-    with connect() as c:
-        return [_row(r) for r in c.execute(q).fetchall()]
 
+def list_reports(only_potholes=False, limit=100, offset=0, status=None):
+    conditions = []
+    params = []
+
+    if only_potholes:
+        conditions.append("is_pothole = 1")
+
+    if status:
+        conditions.append("status = ?")
+        params.append(status)
+
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+
+    with connect() as c:
+        total = c.execute(
+            "SELECT COUNT(*) FROM reports" + where,
+            params
+        ).fetchone()[0]
+
+        rows = c.execute(
+            "SELECT * FROM reports"
+            + where
+            + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            params + [limit, offset]
+        ).fetchall()
+
+        stats = c.execute("""
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(is_pothole), 0) AS potholes,
+                COALESCE(SUM(CASE
+                    WHEN is_pothole = 1 AND status != '완료'
+                    THEN 1 ELSE 0 END), 0) AS waiting,
+                COALESCE(SUM(CASE
+                    WHEN is_pothole = 1 AND status = '완료'
+                    THEN 1 ELSE 0 END), 0) AS done
+            FROM reports
+        """).fetchone()
+
+    items = [_row(r) for r in rows]
+
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(items) < total,
+        "stats": {
+            "total": stats["total"],
+            "potholes": stats["potholes"],
+            "waiting": stats["waiting"],
+            "done": stats["done"]
+        }
+    }
 
 def get_report(rid):
     with connect() as c:
